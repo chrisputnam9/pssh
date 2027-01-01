@@ -517,6 +517,48 @@ class PSSH_Config
     }//end getTeamKeys()
 
     /**
+     * SSH directives that execute local commands or alter config parsing and must
+     * not be written from untrusted/synced JSON configs.
+     *
+     * @var array
+     */
+    public static $BLOCKED_SSH_DIRECTIVES = [
+        'proxycommand',
+        'localcommand',
+        'permitlocalcommand',
+        'knownhostscommand',
+        'match',
+        'include',
+    ];
+
+    /**
+     * Validate a single-line SSH config token (alias, directive name, or value).
+     *
+     * @param string $token Token to validate.
+     *
+     * @return boolean True if free of newlines and null bytes.
+     */
+    public static function isSafeSshConfigToken(string $token): bool
+    {
+        return !preg_match('/[\r\n\0]/', $token);
+    }//end isSafeSshConfigToken()
+
+    /**
+     * Check whether an SSH directive key is allowed to be exported.
+     *
+     * @param string $key Directive name (any case).
+     *
+     * @return boolean True if allowed and safe.
+     */
+    public static function isAllowedSshDirective(string $key): bool
+    {
+        if (!self::isSafeSshConfigToken($key) || !preg_match('/^[A-Za-z][A-Za-z0-9]*$/', $key)) {
+            return false;
+        }
+        return !in_array(strtolower($key), self::$BLOCKED_SSH_DIRECTIVES, true);
+    }//end isAllowedSshDirective()
+
+    /**
      * Get Team Keys Identifier
      *
      * @return string The team key identifier string.
@@ -526,9 +568,8 @@ class PSSH_Config
         if (is_null($this->team_keys_identifier)) {
             $this->team_keys_identifier = 'team keys';
             $this->log("Reading in team keys...");
-            $this->team_keys_identifier = array();
             if (!empty($this->data['pssh']) and !empty($this->data['pssh']['team_keys_identifier'])) {
-                $this->team_keys_identifier = $this->data['pssh']['team_keys_identifier'];
+                $this->team_keys_identifier = (string) $this->data['pssh']['team_keys_identifier'];
             }
         }
         return $this->team_keys_identifier;
@@ -795,13 +836,22 @@ class PSSH_Config
         }
 
         $terms = array_merge($terms, $ips);
+        $quoted_terms = array_map(
+            function ($t) {
+                return preg_quote($t, '`');
+            },
+            array_filter($terms, function ($t) {
+                return $t !== '';
+            })
+        );
+        $quoted_termstring = preg_quote($termstring, '`');
 
-        $terms_pattern = "(" . implode("|", $terms) . ")";
+        $terms_pattern = "(" . implode("|", $quoted_terms) . ")";
 
         // Patterns for search, keyed by levity
         $patterns = [
-            4 => "\b$termstring\b",
-            3 => "$termstring",
+            4 => "\b$quoted_termstring\b",
+            3 => "$quoted_termstring",
             2 => "\b$terms_pattern\b",
             1 => "$terms_pattern",
         ];
@@ -879,6 +929,7 @@ class PSSH_Config
             $json = json_encode($this->data, JSON_PRETTY_PRINT);
         }
         file_put_contents($path, $json);
+        @chmod($path, 0600);
     }//end writeJSON()
 
     /**
@@ -919,7 +970,13 @@ class PSSH_Config
             foreach ($this->data['ssh'] as $key => $value) {
                 // $this->log(" - $key: $value");
                 $Key = isset(self::$CONFIG_KEYS[$key]) ? self::$CONFIG_KEYS[$key] : ucwords($key);
-                fwrite($path_handle, $Key . ' ' . $value . "\n");
+                $val_str = (string) $value;
+                if (!self::isAllowedSshDirective($Key) || !self::isSafeSshConfigToken($val_str)) {
+                    fclose($path_handle);
+                    $this->error("Unsafe or disallowed SSH config directive '$Key' encountered during export");
+                    return;
+                }
+                fwrite($path_handle, $Key . ' ' . $val_str . "\n");
             }
         }
 
@@ -938,6 +995,7 @@ class PSSH_Config
         fwrite($path_handle, "\n# vim: syntax=sshconfig");
 
         fclose($path_handle);
+        @chmod($path, 0600);
     }//end writeSSH()
 
     /**
@@ -967,11 +1025,21 @@ class PSSH_Config
      **/
     public function writeSSHHost(string $alias, array $host): string
     {
+        if (!self::isSafeSshConfigToken($alias) || trim($alias) === '') {
+            throw new InvalidArgumentException("Invalid SSH host alias in configuration");
+        }
         $output = "";
         $output .= 'Host ' . $alias . "\n";
         foreach ($host['ssh'] as $key => $value) {
             $Key = isset(self::$CONFIG_KEYS[$key]) ? self::$CONFIG_KEYS[$key] : ucwords($key);
-            $output .= '    ' . $Key . ' ' . $value . "\n";
+            $val_str = (string) $value;
+            if (!self::isAllowedSshDirective($Key)) {
+                throw new InvalidArgumentException("Disallowed SSH directive '$Key' in host '$alias'");
+            }
+            if (!self::isSafeSshConfigToken($val_str)) {
+                throw new InvalidArgumentException("Invalid multiline value for SSH directive '$Key' in host '$alias'");
+            }
+            $output .= '    ' . $Key . ' ' . $val_str . "\n";
         }
         return $output;
     }//end writeSSHHost()

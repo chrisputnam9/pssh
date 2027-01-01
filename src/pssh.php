@@ -714,6 +714,99 @@ class PSSH extends Console_Abstract
     ];
 
     /**
+     * Validate a host alias for safe use as an SSH argument.
+     *
+     * @param string $alias Host alias to validate.
+     *
+     * @return boolean True if the alias is safe.
+     */
+    public static function isValidAlias(string $alias): bool
+    {
+        if ($alias === '' || $alias[0] === '-') {
+            return false;
+        }
+        return (bool) preg_match('/^[A-Za-z0-9._:@-]+$/', $alias);
+    }//end isValidAlias()
+
+    /**
+     * Validate a single-line SSH public key string.
+     *
+     * @param string $key SSH public key line.
+     *
+     * @return boolean True if the key matches a valid single-line SSH public key format.
+     */
+    public static function isValidSshPublicKey(string $key): bool
+    {
+        if ($key === '' || preg_match('/[\r\n\0]/', $key)) {
+            return false;
+        }
+        return (bool) preg_match(
+            '/^(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp(?:256|384|521)|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+\/=]+(?:\s+[^\r\n\0]*)?$/',
+            trim($key)
+        );
+    }//end isValidSshPublicKey()
+
+    /**
+     * Build a validated authorized_keys payload from team keys.
+     *
+     * @param string $identifier Comment identifier for the block.
+     * @param array  $team_keys  Team keys structure from PSSH_Config::getTeamKeys().
+     *
+     * @return string Formatted authorized_keys block.
+     * @throws InvalidArgumentException If any SSH public key is invalid.
+     */
+    public static function buildAuthorizedKeysPayload(string $identifier, array $team_keys): string
+    {
+        $safe_identifier = preg_replace('/[\r\n\0]+/', ' ', trim($identifier));
+        if ($safe_identifier === '') {
+            $safe_identifier = 'team keys';
+        }
+
+        $lines = [
+            '# ----------------------------------',
+            '# BEGIN - ' . $safe_identifier,
+        ];
+
+        foreach ($team_keys as $team => $users) {
+            if (!is_array($users)) {
+                continue;
+            }
+            foreach ($users as $name => $user) {
+                if (!is_array($user) || empty($user['keys']) || !is_array($user['keys'])) {
+                    continue;
+                }
+                foreach ($user['keys'] as $key) {
+                    $key_str = is_array($key) && isset($key['key']) ? trim((string) $key['key']) : '';
+                    if (!self::isValidSshPublicKey($key_str)) {
+                        throw new InvalidArgumentException("Invalid SSH public key entry in team keys for '$team/$name'");
+                    }
+                    $lines[] = $key_str;
+                }
+            }
+        }
+
+        $lines[] = '# END - ' . $safe_identifier;
+        $lines[] = '# ----------------------------------';
+
+        return implode("\n", $lines) . "\n";
+    }//end buildAuthorizedKeysPayload()
+
+    /**
+     * Validate a git SSH remote URL for sync.
+     *
+     * @param string $remote Git remote string.
+     *
+     * @return boolean True if the remote is a valid git@ SSH remote without shell metacharacters.
+     */
+    public static function isValidGitSyncRemote(string $remote): bool
+    {
+        if (preg_match('/[\r\n\0\s]/', $remote)) {
+            return false;
+        }
+        return (bool) preg_match('/^git@[A-Za-z0-9._-]+:[A-Za-z0-9._\/-]+$/', $remote);
+    }//end isValidGitSyncRemote()
+
+    /**
      * Initialize host - interactive, or specify options
      *
      * @param string  $alias          The host alias to initialize.
@@ -732,6 +825,9 @@ class PSSH extends Console_Abstract
      */
     public function init_host(string $alias, $copy_key = null, $copy_team_keys = null, string $team_config = null, bool $cli = null)
     {
+        if (!self::isValidAlias($alias)) {
+            $this->error("Invalid host alias '$alias'");
+        }
 
         // Copy Key?
         if (is_null($copy_key)) {
@@ -749,40 +845,40 @@ class PSSH extends Console_Abstract
                 }
                 $config->readJson($team_config);
 
-                $identifier = $config->getTeamKeysIdentifier();
+                $identifier = (string) $config->getTeamKeysIdentifier();
                 $team_keys = $config->getTeamKeys();
                 if (empty($team_keys)) {
                     $this->warn('No team key config found, copying your key instead');
+                    $copy_team_keys = false;
                 }
             }
 
             $this->output('Enter ssh password for this host if prompted');
 
             if ($copy_team_keys) {
-                $config = <<<____KEYS____
-# ----------------------------------
-# BEGIN - {$identifier}
-
-____KEYS____;
-                foreach ($team_keys as $team => $users) {
-                    foreach ($users as $name => $user) {
-                        foreach ($user['keys'] as $key) {
-                            $config .= $key['key'] . "\n";
-                        }
-                    }
+                try {
+                    $payload = self::buildAuthorizedKeysPayload($identifier, $team_keys);
+                } catch (InvalidArgumentException $e) {
+                    $this->error($e->getMessage());
+                    return;
                 }
 
-                $config .= <<<____KEYS____
-# END - {$identifier}
-# ----------------------------------
-____KEYS____;
-
-                $this->exec(
-                    "ssh $alias 'mkdir -p ~/.ssh && echo \"" . $config . "\"" .
-                    " >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys'"
-                );
+                $descriptors = [
+                    0 => ['pipe', 'r'],
+                    1 => STDOUT,
+                    2 => STDERR,
+                ];
+                $remote_cmd = 'umask 077 && mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys';
+                $proc = proc_open(['ssh', '--', $alias, $remote_cmd], $descriptors, $pipes);
+                if (!is_resource($proc)) {
+                    $this->error("Failed to launch ssh process for host '$alias'");
+                    return;
+                }
+                fwrite($pipes[0], $payload);
+                fclose($pipes[0]);
+                proc_close($proc);
             } else {
-                $this->exec("ssh-copy-id $alias");
+                $this->exec("ssh-copy-id -- " . escapeshellarg($alias));
             }//end if
         }//end if
 
@@ -791,7 +887,7 @@ ____KEYS____;
             $cli = $this->confirm('Set up server cli tools?');
         }
         if ($cli) {
-            $this->exec("bash {$this->cli_script} $alias");
+            $this->exec("bash " . escapeshellarg($this->cli_script) . " " . escapeshellarg($alias));
         }
     }//end init_host()
 
@@ -1000,6 +1096,11 @@ ____KEYS____;
         $this->output('Syncing...');
 
         if (substr($this->sync, 0, 4) == 'git@') {
+            if (!self::isValidGitSyncRemote($this->sync)) {
+                $this->error("Invalid git sync remote configured");
+                return;
+            }
+
             // Temporarily switch to config_dir
             $original_dir = getcwd();
             chdir($this->config_dir);
@@ -1008,7 +1109,7 @@ ____KEYS____;
             if (!is_dir($this->config_dir . DS . '.git')) {
                 // $this->log('Running commands to initialize git');
                 $this->exec("git init");
-                $this->exec("git remote add sync {$this->sync}");
+                $this->exec("git remote add sync " . escapeshellarg($this->sync));
             }
 
             // Pull
@@ -1033,7 +1134,7 @@ GITGNORE;
             // Push
             // $this->log('Committing and pushing to remote (sync)');
             $this->exec("git add . --all");
-            $this->exec("git commit -m \"Automatic sync commit - {$this->stamp()}\"");
+            $this->exec("git commit -m " . escapeshellarg("Automatic sync commit - {$this->stamp()}"));
             $this->exec("git push sync master");
 
             // Switch back to original directory
@@ -1057,7 +1158,8 @@ GITGNORE;
         ];
         $this->json_import_path = $config_dir . DS . 'ssh_config_imported.json';
 
-        $this->ssh_config_path = $_SERVER['HOME'] . DS . '.ssh' . DS . 'config';
+        $home_dir = method_exists($this, 'getHomeDir') ? $this->getHomeDir() : ($_SERVER['HOME'] ?? '');
+        $this->ssh_config_path = $home_dir . DS . '.ssh' . DS . 'config';
 
         $cli_script = $config_dir . DS . 'ssh_cli.sh';
         if (is_file($cli_script)) {
@@ -1068,7 +1170,9 @@ GITGNORE;
     }//end initConfig()
 }//end class
 
-PSSH::run($argv);
+if (!defined('PSSH_NO_AUTORUN')) {
+    PSSH::run($argv);
+}
 
 // Note: leave the end tag for packaging
 ?>
